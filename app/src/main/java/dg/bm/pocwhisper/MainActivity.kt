@@ -2,7 +2,9 @@ package dg.bm.pocwhisper
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Bundle
@@ -34,10 +36,13 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
+
+
 class MainActivity : ComponentActivity() {
 
     private var recognizer: OfflineRecognizer? = null
     private var vad: Vad? = null
+    private var tts: OfflineTts? = null
 
     // Audio
     private val sampleRate = 16000
@@ -47,6 +52,7 @@ class MainActivity : ComponentActivity() {
 
     // Control
     private val isServiceRunning = AtomicBoolean(false)
+    private val isTtsPlaying = AtomicBoolean(false) // <--- NUEVO: gate para evitar traslape
     private var audioRecord: AudioRecord? = null
     private var assistantJob: Job? = null
 
@@ -61,6 +67,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
@@ -83,6 +90,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         stopAssistant()
+        tts?.release()
         super.onDestroy()
     }
 
@@ -156,12 +164,86 @@ class MainActivity : ComponentActivity() {
                 vad = Vad(assetManager, vadConfig)
                 Log.d("MrAgent", "Silero VAD Cargado")
 
+                // 3) TTS Piper (Claude-high-int8)
+                val ttsModelDir = "piper_models/vits-piper-es_MX-claude-high-int8"
+                copyAssets(ttsModelDir)
+                val modelFolder = File(filesDir, ttsModelDir)
+
+                val vitsConfig = OfflineTtsVitsModelConfig().apply {
+                    model = "${modelFolder.absolutePath}/es_MX-claude-high.onnx"
+                    tokens = "${modelFolder.absolutePath}/tokens.txt"
+                    dataDir = "${modelFolder.absolutePath}/espeak-ng-data"
+                    noiseScale = 0.667f
+                    noiseScaleW = 0.8f
+                    lengthScale = 1.0f
+                    lexicon = ""
+                }
+
+                val ttsConfig = OfflineTtsConfig().apply {
+                    model = OfflineTtsModelConfig().apply {
+                        vits = vitsConfig
+                        numThreads = 2
+                    }
+                }
+
+                // Se pasa null como AssetManager para forzar el uso de paths de archivos
+                tts = OfflineTts(null, ttsConfig)
+                Log.d("MrAgent", "TTS Cargado Correctamente")
+
                 withContext(Dispatchers.Main) { statusMessage.value = "Listo (VAD Activo)" }
 
             } catch (e: Exception) {
                 Log.e("MrAgent", "Error Carga: ${e.message}", e)
                 withContext(Dispatchers.Main) { statusMessage.value = "Error Carga" }
             }
+        }
+    }
+
+    // NUEVO: reproduce y BLOQUEA hasta terminar; mientras tanto, el loop ignora el mic.
+    private suspend fun speakTextBlocking(text: String) {
+        val localTts = tts ?: return
+        if (text.isBlank()) return
+        if (isTtsPlaying.get()) return // evita re-entradas simples
+
+        isTtsPlaying.set(true)
+        try {
+            withContext(Dispatchers.Main) { statusMessage.value = "Hablando..." }
+
+            val audio = withContext(Dispatchers.IO) { localTts.generate(text) }
+            val samples = audio.samples
+            val ttsRate = audio.sampleRate
+
+            val audioTrack = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                        .setSampleRate(ttsRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(samples.size * 4)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+
+            audioTrack.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
+            audioTrack.play()
+
+            // Espera aproximada (suficiente para tu caso: bloquear captura mientras reproduce)
+            val durationMs = (samples.size.toFloat() / ttsRate * 1000).toLong()
+            delay(durationMs + 150)
+
+            try { audioTrack.stop() } catch (_: Exception) {}
+            audioTrack.release()
+        } catch (e: Exception) {
+            Log.e("MrAgent", "TTS Error: ${e.message}", e)
+        } finally {
+            isTtsPlaying.set(false)
         }
     }
 
@@ -206,6 +288,15 @@ class MainActivity : ComponentActivity() {
                     val read = audioRecord?.read(shortBuf, 0, shortBuf.size) ?: 0
                     if (read <= 0) continue
 
+                    // NUEVO: mientras el TTS está sonando, ignoramos entrada y reseteamos estado VAD/acumuladores.
+                    if (isTtsPlaying.get()) {
+                        if (isSpeaking) isSpeaking = false
+                        localVad.reset()
+                        preRoll.clear()
+                        speechAcc.toFloatArrayAndReset()
+                        continue
+                    }
+
                     for (i in 0 until read) floatBuf[i] = shortBuf[i] / 32768.0f
                     preRoll.push(floatBuf, read)
                     localVad.acceptWaveform(floatBuf.copyOfRange(0, read))
@@ -225,6 +316,8 @@ class MainActivity : ComponentActivity() {
                         localVad.reset()
                         preRoll.clear()
                         if (toProcess.size > 2000) {
+                            // Importante: procesamos en el mismo scope IO, pero la reproducción BLOQUEA
+                            // y el loop ignorará mic mientras tanto.
                             processAudio(toProcess)
                         } else {
                             withContext(Dispatchers.Main) { statusMessage.value = "Escuchando..." }
@@ -257,10 +350,21 @@ class MainActivity : ComponentActivity() {
             val result = localRecognizer.getResult(stream)
             stream.release()
 
-            val text = result.text.trim().orEmpty()
+            val text = result?.text?.trim().orEmpty()
 
             if (text.isNotBlank()) {
                 withContext(Dispatchers.Main) { transcriptionList.add(text) }
+
+                try {
+                    speakTextBlocking(text)
+                    Log.d("KOOG", "Agent result: $result")
+                } catch (t: Throwable) {
+                    Log.e("KOOG", "Agent failed", t)
+                    // NUEVO: habla de forma bloqueante (y el loop ignora el mic hasta que termina)
+                    speakTextBlocking(text)
+                }
+
+
             }
 
             withContext(Dispatchers.Main) { statusMessage.value = "Escuchando..." }
