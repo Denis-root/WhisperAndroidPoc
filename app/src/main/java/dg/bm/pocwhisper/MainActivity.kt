@@ -357,9 +357,9 @@ class MainActivity : ComponentActivity() {
 
                 try {
                     speakTextBlocking(text)
-                    Log.d("KOOG", "Agent result: $result")
+                    Log.d("ASR", "Agent result: $result")
                 } catch (t: Throwable) {
-                    Log.e("KOOG", "Agent failed", t)
+                    Log.e("ASR", "Agent failed", t)
                     // NUEVO: habla de forma bloqueante (y el loop ignora el mic hasta que termina)
                     speakTextBlocking(text)
                 }
